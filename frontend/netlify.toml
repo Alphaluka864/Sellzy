@@ -10,7 +10,7 @@
 #    Netlify proxies time out after 26 seconds, so keep API calls short.
 [[redirects]]
   from = "/api/*"
-  to = "https://YOUR-API-HOST/api/:splat"
+  to = "https://sellzy.onrender.com/api/:splat"
   status = 200
   force = true
 
