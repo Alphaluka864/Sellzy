@@ -1,0 +1,5 @@
+@tailwind base; @tailwind components; @tailwind utilities;
+body { @apply bg-brand-mint font-sans text-slate-700 antialiased; }
+.btn { @apply inline-flex items-center justify-center rounded-full px-4 py-1.5 text-sm font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand; }
+.btn-primary { @apply btn bg-brand text-white hover:bg-brand-dark; }
+.btn-outline { @apply btn border border-slate-300 bg-white text-slate-800 hover:bg-slate-50; }

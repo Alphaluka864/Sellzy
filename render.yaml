@@ -1,0 +1,23 @@
+# FREE setup: ONE Render web service serves both the website and the API from a single address;
+# your data lives in a free Neon PostgreSQL database (create it first, see DEPLOYMENT.md).
+# Render's own free database is NOT used because it expires after 30 days and is then deleted.
+# Free-tier limits change: re-check https://render.com/docs/free before relying on this.
+services:
+  - type: web
+    name: sellzy
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    plan: free
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: SECRET_KEY
+        generateValue: true          # Render creates a long random value for you
+      - key: DATABASE_URL
+        sync: false                  # you paste the Neon connection string when Render asks
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false                  # 12+ characters; used once to create the first admin

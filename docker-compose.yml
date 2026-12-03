@@ -1,0 +1,14 @@
+# Local single-container run on http://localhost:8000. For real deployments see DEPLOYMENT.md.
+services:
+  app:
+    build: .
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      # "development" because the secure session cookie needs HTTPS; use "production" only behind an HTTPS proxy.
+      APP_ENV: ${APP_ENV:-development}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@sellzy.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes: ["sellzy-data:/data"]
+volumes:
+  sellzy-data:
