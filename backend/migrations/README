@@ -1,1 +1,44 @@
-Generic single-database configuration.
+Sellzy database migrations
+===========================
+
+M1 is additive and forward-only. Operational stock, reservation, audit, refresh-session,
+and status-history tables must not be dropped by a downgrade.
+
+Fresh development database
+--------------------------
+
+Create an empty disposable SQLite/PostgreSQL database and run:
+
+    alembic upgrade head
+
+Do not mix Base.metadata.create_all() with an empty Alembic database unless the database
+adoption procedure below is explicitly followed.
+
+Existing create_all database
+----------------------------
+
+Never stamp or migrate a real create_all database automatically.
+
+For a disposable or explicitly approved database:
+
+1. Stop writes and take a backup/schema export.
+2. Compare the existing tables and columns against revision c72ed8643b29.
+3. Run a migration on a copy first.
+4. Only after exact schema verification, if the database contains the initial Sellzy
+   schema but no Alembic revision, run:
+
+       alembic stamp c72ed8643b29
+
+5. Verify Alembic history.
+6. Run:
+
+       alembic upgrade head
+7. Run migration validation queries and verify the inventory quarantine report.
+
+Production database
+-------------------
+
+Production adoption requires a reviewed backup, a pre-deployment migration copy,
+schema verification, and controlled write downtime if required. No automatic
+stamp is permitted. Run migrations outside application startup and gate application
+startup on migration success.
