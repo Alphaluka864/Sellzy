@@ -5,7 +5,8 @@ from sqlalchemy import Date, String, cast, func, or_, select
 from sqlalchemy.orm import Session
 from ..db import get_db
 from ..deps import current_user, iso, num, page_params, paged, parse_date, on_date
-from ..models import Order, OrderItem, Product, Transaction, now
+from ..inventory_reads import inventory_read, inventory_statement
+from ..models import Order, OrderItem, Transaction, now
 from .catalog import level
 
 router = APIRouter(dependencies=[Depends(current_user)])
@@ -57,15 +58,49 @@ def transactions(search: str = "", status: str = "", method: str = "", date: str
 def dashboard(db: Session = Depends(get_db)):
     live = Order.status != "Cancelled"
     revenue = num(db.scalar(select(func.coalesce(func.sum(Order.total), 0)).where(live)))
-    prods = db.scalars(select(Product)).all()
+    inventory = [inventory_read(result) for result in db.execute(inventory_statement())]
+    inventory_status = {
+        "verified": 0,
+        "missing": 0,
+        "quarantined": 0,
+        "unreconciled": 0,
+    }
+    for item in inventory:
+        inventory_status[item.inventory_status] += 1
     days = [(now() - timedelta(days=i)).date() for i in range(6, -1, -1)]
     by_day = {d: 0.0 for d in days}
     for o in db.scalars(select(Order).where(live, Order.created_at >= now() - timedelta(days=8))):
         if o.created_at.date() in by_day: by_day[o.created_at.date()] += num(o.total)
-    low = sorted((p for p in prods if level(p) == "low"), key=lambda p: p.quantity)[:5]
+    low = sorted(
+        (
+            item
+            for item in inventory
+            if item.inventory_status == "verified"
+            and level(item.on_hand, item.reserved, item.reorder_level) == "low"
+        ),
+        key=lambda item: item.on_hand,
+    )[:5]
     return {
-        "summary": {"revenue": revenue, "orders": db.scalar(select(func.count(Order.id))) or 0, "products": len(prods), "low_stock": sum(level(p) == "low" for p in prods)},
+        "summary": {
+            "revenue": revenue,
+            "orders": db.scalar(select(func.count(Order.id))) or 0,
+            "products": len(inventory),
+            "low_stock": sum(
+                item.inventory_status == "verified"
+                and level(item.on_hand, item.reserved, item.reorder_level) == "low"
+                for item in inventory
+            ),
+            "inventory_status": inventory_status,
+        },
         "revenue_series": [{"label": d.strftime("%a"), "revenue": round(v, 2)} for d, v in by_day.items()],
         "recent_orders": [{"id": f"#{o.id}", "customer": o.customer, "total": num(o.total), "status": o.status, "created_at": iso(o.created_at)} for o in db.scalars(select(Order).order_by(Order.id.desc()).limit(5))],
-        "low_stock": [{"id": f"#{p.id}", "name": p.name, "quantity": p.quantity} for p in low],
+        "low_stock": [
+            {
+                "id": f"#{item.product.id}",
+                "name": item.product.name,
+                "quantity": item.on_hand,
+                "inventory_status": item.inventory_status,
+            }
+            for item in low
+        ],
     }

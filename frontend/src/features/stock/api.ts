@@ -1,11 +1,21 @@
 import { api } from "@/lib/api";
+import type { InventoryStatus } from "../inventory/api";
 
-export type StockLevel = "available" | "low" | "out";
+export type StockLevel = "available" | "low" | "out" | "unavailable";
 export type StockRow = {
-  id: string; name: string; image?: string | null; category: string; price: number; quantity: number;
-  stock_level: StockLevel; warehouse: string; seller: string; updated_at: string; status: string;
+  id: string; name: string; image?: string | null; category: string; price: number; quantity: number | null;
+  stock_level: StockLevel; inventory_status: InventoryStatus; warehouse: string; seller: string; updated_at: string; status: string;
 };
-export type Summary = { total: number; in_stock: number; low_stock: number; out_of_stock: number };
+export type Summary = {
+  total: number;
+  in_stock: number;
+  low_stock: number;
+  out_of_stock: number;
+  verified: number;
+  missing: number;
+  quarantined: number;
+  unreconciled: number;
+};
 export type Filters = { page: number; page_size: number; search: string; category: string; status: string; stock_range: string; date: string };
 export type Page = { items: StockRow[]; total: number; pages: number };
 

@@ -1,14 +1,39 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
-import { getProduct } from "./api";
+import { getProduct, type StockLevel } from "./api";
+
+const stockLevelLabel: Record<StockLevel, string> = {
+  available: "Available stock",
+  low: "Low Stock",
+  out: "Out of Stock",
+  unavailable: "Inventory unavailable",
+};
+const inventoryStatusLabel: Record<string, string> = {
+  verified: "Verified",
+  missing: "Missing inventory",
+  quarantined: "Quarantined",
+  unreconciled: "Unreconciled",
+};
+const labelFor = (labels: Record<string, string>, value: string, fallback: string) =>
+  Object.prototype.hasOwnProperty.call(labels, value) ? labels[value] : fallback;
 
 export default function ProductViewPage() {
   const { id = "" } = useParams();
   const { data: p, isLoading, isError } = useQuery({ queryKey: ["product", id], queryFn: () => getProduct(id) });
-  const rows: [string, string | number][] = p ? [
-    ["ID", p.id], ["Category", p.category], ["Price", `$${p.price}`], ["Quantity", `${p.quantity} pcs`], ["Stock level", { available: "Available stock", low: "Low Stock", out: "Out of Stock" }[p.stock_level]],
-    ["Warehouse", p.warehouse], ["Seller", p.seller], ["Last Updated", new Date(p.updated_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })], ["Status", p.status],
-  ] : [];
+  const rows: [string, string | number][] = p
+    ? [
+        ["ID", p.id],
+        ["Category", p.category],
+        ["Price", `$${p.price}`],
+        ["Quantity", p.quantity === null ? "Unavailable" : `${p.quantity} pcs`],
+        ["Stock level", labelFor(stockLevelLabel, p.stock_level, `Unknown (${String(p.stock_level)})`)],
+        ["Inventory status", labelFor(inventoryStatusLabel, p.inventory_status, `Unknown (${String(p.inventory_status)})`)],
+        ["Warehouse", p.warehouse],
+        ["Seller", p.seller],
+        ["Last Updated", new Date(p.updated_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })],
+        ["Status", p.status],
+      ]
+    : [];
   return (
     <section className="rounded-2xl bg-white p-6 shadow-sm">
       <div className="flex items-center justify-between">

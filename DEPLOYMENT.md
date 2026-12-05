@@ -75,6 +75,8 @@ To avoid the slow first visit, create a free monitor (for example at uptimerobot
   ```
 - **Not created by this project:** customer **orders, transactions, earnings, refund requests, reviews and inbox messages** come from a customer-facing storefront or payment provider. Until something writes to those tables, those pages stay empty.
 - **Demo data** is for local development only; the server refuses it in production.
+- New demo-seed runs provision `WarehouseStock` for the products they create. Older initialized databases may contain products without a stock projection; rerunning the current seed does not backfill them. Those products remain `missing` inventory, and legacy `Product.quantity` / `Product.reserved` values are not verified stock. Any future adoption must explicitly validate each product's warehouse assignment and quarantine invalid or ambiguous records; do not infer verified inventory by silently copying legacy quantities.
+- **M1 warehouse rule:** each product has one assigned operational warehouse (`Product.warehouse_id`), and its `WarehouseStock` projection and adjustments must use that warehouse. Multi-warehouse inventory, transfers, and cross-warehouse allocation are outside M1 scope and require a separate architectural extension.
 - **Withdrawals** are recorded with a masked account (`****1234`) as Pending; paying them out is outside this project.
 
 ## 7. Optional: website on Netlify instead (free, commercial use allowed)

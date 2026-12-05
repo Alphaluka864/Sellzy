@@ -6,7 +6,10 @@ open(f"{_static}/index.html", "w").write("<html>spa</html>"); open(f"{_static}/a
 os.environ["STATIC_DIR"] = _static
 from fastapi.testclient import TestClient
 from app import seed
+from app.db import SessionLocal
 from app.main import app
+from app.models import Product, StockMovement
+from sqlalchemy import func, select
 
 seed.run(demo=True)
 c = TestClient(app)
@@ -40,11 +43,15 @@ def test_date_filters_actually_match():
 def test_stock_shapes_and_filters():
     h, _ = auth()
     s = c.get("/api/products/stock/summary", headers=h).json()
-    assert s["total"] == 60 and s["in_stock"] + s["low_stock"] + s["out_of_stock"] == 60
+    assert s["total"] == 60
+    assert s["in_stock"] + s["low_stock"] + s["out_of_stock"] == 60
+    assert s["verified"] == 60 and s["missing"] == 0
     p = c.get("/api/products/stock?page=1&page_size=10", headers=h).json()
     assert len(p["items"]) == 10 and p["total"] == 60 and p["pages"] == 6
     assert {"id", "name", "category", "price", "quantity", "stock_level", "warehouse", "seller", "updated_at", "status"} <= set(p["items"][0])
-    assert all(i["stock_level"] == "out" for i in c.get("/api/products/stock?stock_range=0&page_size=100", headers=h).json()["items"])
+    zero_stock = c.get("/api/products/stock?stock_range=0&page_size=100", headers=h).json()
+    assert zero_stock["total"] == 12
+    assert all(item["stock_level"] == "out" for item in zero_stock["items"])
     assert c.get("/api/products/stock?date=nope", headers=h).status_code == 422
     assert c.get("/api/products?status=Draft&page_size=100", headers=h).json()["total"] == 7
     assert c.get("/api/products/stock/export", headers=h).text.startswith("ID,Product")
@@ -53,10 +60,20 @@ def test_create_view_adjust():
     h, _ = auth()
     r = c.post("/api/products/stock", headers=h, json={"name": "New Thing", "category": "Fashion", "price": 12.5, "quantity": 3, "warehouse": "#WR-009", "status": "Published"})
     assert r.status_code == 201 and r.json()["stock_level"] == "low"
+    assert r.json()["inventory_status"] == "verified" and r.json()["quantity"] == 3
+    assert r.json()["name"] == "New Thing"
     pid = r.json()["id"].lstrip("#")
     assert c.get(f"/api/products/{pid}", headers=h).json()["name"] == "New Thing"
     assert c.post("/api/products/stock", headers=h, json={"name": "x", "category": "Nope", "price": 1, "quantity": 1, "warehouse": "w", "status": "Published"}).status_code == 422
-    assert c.patch(f"/api/inventory/{pid}", headers=h, json={"on_hand": 0}).json()["on_hand"] == 0
+    db = SessionLocal()
+    before = db.scalar(select(func.count(StockMovement.id)))
+    legacy_update = c.patch(f"/api/inventory/{pid}", headers=h, json={"on_hand": 0})
+    assert legacy_update.status_code == 409
+    assert "Use POST" in legacy_update.json()["detail"]
+    assert c.get(f"/api/products/{pid}", headers=h).json()["quantity"] == 3
+    assert db.get(Product, int(pid)).quantity == 3
+    assert db.scalar(select(func.count(StockMovement.id))) == before
+    db.close()
     assert "#WR-009" in [w["name"] for w in c.get("/api/warehouses", headers=h).json()]
 
 def test_catalog_orders_comms():
@@ -204,7 +221,7 @@ def test_role_matrix():
     pid = c.get("/api/products/stock?page_size=1", headers=h).json()["items"][0]["id"].lstrip("#")
     rv = c.get("/api/products/reviews?status=Pending", headers=h).json()["items"][0]["id"]
     assert sue.patch(f"/api/inventory/{pid}", headers=sh, json={"on_hand": 50}).status_code == 403   # support cannot change stock
-    assert ian.patch(f"/api/inventory/{pid}", headers=ih, json={"on_hand": 50}).status_code == 200   # clerk can
+    assert ian.patch(f"/api/inventory/{pid}", headers=ih, json={"on_hand": 50}).status_code == 409   # authorized clerk receives legacy-write conflict
     assert ian.patch(f"/api/products/reviews/{rv}", headers=ih, json={"status": "Approved"}).status_code == 403
     assert sue.patch(f"/api/products/reviews/{rv}", headers=sh, json={"status": "Approved"}).status_code == 200
     for who, hd in ((sue, sh), (ian, ih)):

@@ -5,6 +5,7 @@ from sqlalchemy import select
 from .config import PROD
 from .db import Base, SessionLocal, engine
 from . import models as m
+from .inventory import provision_initial_stock
 from .security import hash_password
 
 def run(demo: bool):
@@ -29,9 +30,13 @@ def run(demo: bool):
         prods = []
         for i in range(60):
             q = [82, 10, 0, 45, 120][i % 5]
-            prods.append(m.Product(name=f"Product {i + 1}", category=cats[i % 5], warehouse=whs[i % 3], price=rnd.choice([20, 40, 65, 99]), quantity=q, reserved=min(q, i % 4),
+            prods.append(m.Product(name=f"Product {i + 1}", category=cats[i % 5], warehouse=whs[i % 3], price=rnd.choice([20, 40, 65, 99]), quantity=q, reserved=0,
                                    status="Draft" if i % 9 == 0 else "Published", seller="Eleanor Pena", updated_at=m.now() - timedelta(days=i % 20)))
-        db.add_all(prods + [m.Review(product=prods[i], reviewer=["Eleanor Pena", "Cody Fisher", "Jane Cooper"][i % 3], rating=(i % 5) + 1, comment="Good quality and fast delivery.", status=["Pending", "Approved", "Rejected"][i % 3]) for i in range(20)])
+        db.add_all(prods)
+        db.flush()
+        for product in prods:
+            provision_initial_stock(db, product, on_hand=product.quantity)
+        db.add_all([m.Review(product=prods[i], reviewer=["Eleanor Pena", "Cody Fisher", "Jane Cooper"][i % 3], rating=(i % 5) + 1, comment="Good quality and fast delivery.", status=["Pending", "Approved", "Rejected"][i % 3]) for i in range(20)])
         for i in range(40):
             items = [m.OrderItem(name=p.name, quantity=rnd.randint(1, 3), price=p.price) for p in rnd.sample(prods, rnd.randint(1, 3))]
             o = m.Order(id=50100 + i, customer=["Eleanor Pena", "Cody Fisher", "Jane Cooper"][i % 3], payment="Paid" if i % 2 else "Unpaid", status=["Pending", "Processing", "Shipped", "Delivered", "Cancelled"][i % 5],

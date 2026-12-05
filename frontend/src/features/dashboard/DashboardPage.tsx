@@ -26,6 +26,11 @@ export default function DashboardPage() {
             <span className="grid h-[50px] w-[50px] place-items-center rounded-full bg-white"><I size={24} strokeWidth={1.5} /></span>
             <div><p className="text-xs font-semibold text-slate-800">{l}</p><p className="text-[26px] font-bold leading-tight text-slate-900">{v ?? "—"}</p></div></div>)}
         </div>
+        <p className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600" aria-label="Inventory projection status">
+          {(["verified", "missing", "quarantined", "unreconciled"] as const).map((status) => (
+            <span key={status}>{status[0].toUpperCase() + status.slice(1)}: {d?.summary.inventory_status[status] ?? "—"}</span>
+          ))}
+        </p>
       </section>
       <section className={card}>
         <div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-bold text-slate-900">Revenue this week</h2><Link to="/reports/sales" className="text-xs font-semibold text-brand">Full sales report</Link></div>
