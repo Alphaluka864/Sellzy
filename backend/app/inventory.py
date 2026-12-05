@@ -74,6 +74,26 @@ def reservation_payload_hash(
     )
 
 
+def reservation_consumption_payload_hash(
+    *,
+    reservation_id: int,
+    product_id: int,
+    warehouse_id: int,
+    quantity: int,
+    created_by: int | None,
+) -> str:
+    return _canonical_payload_hash(
+        {
+            "operation": "stock_reservation_consumption",
+            "reservation_id": reservation_id,
+            "product_id": product_id,
+            "warehouse_id": warehouse_id,
+            "quantity": quantity,
+            "created_by": created_by,
+        }
+    )
+
+
 def _reservation_replay(
     db: Session,
     *,
@@ -100,6 +120,41 @@ def _reservation_replay(
         raise InventoryAdjustmentError(
             409,
             "Idempotency key was already used with a different payload",
+        )
+    return existing
+
+
+def _reservation_consumption_replay(
+    db: Session,
+    *,
+    idempotency_key: str,
+    payload_hash: str,
+    reservation_id: int,
+    product_id: int,
+    warehouse_id: int,
+    quantity: int,
+    created_by: int | None,
+) -> StockMovement | None:
+    existing = db.scalar(
+        select(StockMovement).where(
+            StockMovement.idempotency_key == idempotency_key
+        )
+    )
+    if existing is None:
+        return None
+    if (
+        existing.payload_hash != payload_hash
+        or existing.product_id != product_id
+        or existing.warehouse_id != warehouse_id
+        or existing.quantity_delta != -quantity
+        or existing.movement_type != "Consumption"
+        or existing.source_type != "reservation"
+        or existing.source_id != reservation_id
+        or existing.actor_id != created_by
+    ):
+        raise InventoryAdjustmentError(
+            409,
+            "Idempotency key was already used with a different operation",
         )
     return existing
 
@@ -435,6 +490,214 @@ def release_stock_reservation(
 
         db.commit()
         return reservation
+    except Exception:
+        db.rollback()
+        raise
+
+
+def consume_stock_reservation(
+    db: Session,
+    *,
+    reservation_id: int,
+    idempotency_key: str,
+) -> StockMovement:
+    if (
+        isinstance(reservation_id, bool)
+        or not isinstance(reservation_id, int)
+        or reservation_id <= 0
+    ):
+        raise InventoryAdjustmentError(
+            422,
+            "reservation_id must be a positive integer",
+        )
+    if (
+        not isinstance(idempotency_key, str)
+        or not idempotency_key.strip()
+        or len(idempotency_key.strip()) > 64
+    ):
+        raise InventoryAdjustmentError(422, "A valid idempotency key is required")
+    idempotency_key = idempotency_key.strip()
+    if db.in_transaction() or db.new or db.dirty or db.deleted:
+        raise InventoryAdjustmentError(
+            409,
+            "Reservation consumption requires a fresh session without an active transaction",
+        )
+
+    payload_hash: str | None = None
+    try:
+        if db.get_bind().dialect.name == "sqlite":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+        reservation = db.execute(
+            select(StockReservation)
+            .where(StockReservation.id == reservation_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if reservation is None:
+            raise InventoryAdjustmentError(404, "Stock reservation not found")
+
+        payload_hash = reservation_consumption_payload_hash(
+            reservation_id=reservation.id,
+            product_id=reservation.product_id,
+            warehouse_id=reservation.warehouse_id,
+            quantity=reservation.quantity,
+            created_by=reservation.created_by,
+        )
+        replay = _reservation_consumption_replay(
+            db,
+            idempotency_key=idempotency_key,
+            payload_hash=payload_hash,
+            reservation_id=reservation.id,
+            product_id=reservation.product_id,
+            warehouse_id=reservation.warehouse_id,
+            quantity=reservation.quantity,
+            created_by=reservation.created_by,
+        )
+        if replay is not None:
+            if reservation.state != "Consumed" or reservation.consumed_at is None:
+                raise InventoryAdjustmentError(
+                    409,
+                    "Consumption movement does not match reservation state",
+                )
+            db.commit()
+            return replay
+        if reservation.state != "Active":
+            raise InventoryAdjustmentError(
+                409,
+                "Only active stock reservations can be consumed",
+            )
+
+        quarantined = db.scalar(
+            select(InventoryQuarantine.id).where(
+                InventoryQuarantine.product_id == reservation.product_id,
+                InventoryQuarantine.status != "Reconciled",
+            )
+        )
+        if quarantined:
+            raise InventoryAdjustmentError(
+                409,
+                "Inventory is quarantined or unreconciled",
+            )
+
+        stock = db.execute(
+            select(WarehouseStock)
+            .where(
+                WarehouseStock.product_id == reservation.product_id,
+                WarehouseStock.warehouse_id == reservation.warehouse_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if stock is None:
+            raise InventoryAdjustmentError(409, "Warehouse stock record not found")
+
+        active_reservations_query = (
+            select(func.coalesce(func.sum(StockReservation.quantity), 0))
+            .where(
+                StockReservation.product_id == reservation.product_id,
+                StockReservation.warehouse_id == reservation.warehouse_id,
+                StockReservation.state == "Active",
+            )
+        )
+        active_reservations = active_reservations_query.scalar_subquery()
+        active_total = db.scalar(active_reservations_query)
+        if active_total != stock.reserved - stock.unallocated_reserved:
+            raise InventoryAdjustmentError(
+                409,
+                "Inventory reservations are unreconciled",
+            )
+
+        creator_role = None
+        if reservation.created_by is not None:
+            creator_role = db.scalar(
+                select(User.role).where(User.id == reservation.created_by)
+            )
+            if creator_role is None:
+                raise InventoryAdjustmentError(
+                    409,
+                    "Reservation creator is unavailable",
+                )
+
+        consumed_at = now()
+        state_result = db.execute(
+            update(StockReservation)
+            .where(
+                StockReservation.id == reservation.id,
+                StockReservation.state == "Active",
+            )
+            .values(state="Consumed", consumed_at=consumed_at)
+            .execution_options(synchronize_session="fetch")
+        )
+        if state_result.rowcount != 1:
+            raise InventoryAdjustmentError(
+                409,
+                "Stock reservation changed during consumption",
+            )
+
+        stock_result = db.execute(
+            update(WarehouseStock)
+            .where(
+                WarehouseStock.id == stock.id,
+                WarehouseStock.on_hand >= reservation.quantity,
+                WarehouseStock.reserved >= reservation.quantity,
+                WarehouseStock.unallocated_reserved
+                <= WarehouseStock.reserved - reservation.quantity,
+                WarehouseStock.on_hand - reservation.quantity
+                >= WarehouseStock.reserved - reservation.quantity,
+                active_reservations
+                == WarehouseStock.reserved
+                - WarehouseStock.unallocated_reserved
+                - reservation.quantity,
+            )
+            .values(
+                on_hand=WarehouseStock.on_hand - reservation.quantity,
+                reserved=WarehouseStock.reserved - reservation.quantity,
+                version=WarehouseStock.version + 1,
+                updated_at=consumed_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if stock_result.rowcount != 1:
+            raise InventoryAdjustmentError(
+                409,
+                "Inventory changed during reservation consumption",
+            )
+
+        movement = StockMovement(
+            idempotency_key=idempotency_key,
+            payload_hash=payload_hash,
+            warehouse_id=reservation.warehouse_id,
+            product_id=reservation.product_id,
+            quantity_delta=-reservation.quantity,
+            movement_type="Consumption",
+            source_type="reservation",
+            source_id=reservation.id,
+            reason="Stock reservation consumed",
+            actor_id=reservation.created_by,
+            actor_role=creator_role,
+        )
+        db.add(movement)
+        db.commit()
+        return movement
+    except IntegrityError:
+        db.rollback()
+        if payload_hash is not None:
+            replay = _reservation_consumption_replay(
+                db,
+                idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
+                reservation_id=reservation_id,
+                product_id=reservation.product_id,
+                warehouse_id=reservation.warehouse_id,
+                quantity=reservation.quantity,
+                created_by=reservation.created_by,
+            )
+            if replay is not None and (
+                reservation.state == "Consumed" and reservation.consumed_at is not None
+            ):
+                db.commit()
+                return replay
+        raise
     except Exception:
         db.rollback()
         raise
