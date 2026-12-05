@@ -29,6 +29,16 @@ class InventoryStockAlreadyExists(Exception):
     pass
 
 
+def _canonical_payload_hash(payload: dict[str, int | str | None]) -> str:
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def adjustment_payload_hash(
     *,
     product_id: int,
@@ -43,13 +53,55 @@ def adjustment_payload_hash(
         "quantity_delta": quantity_delta,
         "reason": reason.strip(),
     }
-    canonical = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return _canonical_payload_hash(payload)
+
+
+def reservation_payload_hash(
+    *,
+    product_id: int,
+    warehouse_id: int,
+    quantity: int,
+    created_by: int | None,
+) -> str:
+    return _canonical_payload_hash(
+        {
+            "operation": "stock_reservation",
+            "product_id": product_id,
+            "warehouse_id": warehouse_id,
+            "quantity": quantity,
+            "created_by": created_by,
+        }
+    )
+
+
+def _reservation_replay(
+    db: Session,
+    *,
+    idempotency_key: str,
+    product_id: int,
+    quantity: int,
+    created_by: int | None,
+    warehouse_id: int | None = None,
+) -> StockReservation | None:
+    existing = db.scalar(
+        select(StockReservation).where(
+            StockReservation.idempotency_key == idempotency_key
+        )
+    )
+    if existing is None:
+        return None
+    expected_hash = reservation_payload_hash(
+        product_id=product_id,
+        warehouse_id=existing.warehouse_id if warehouse_id is None else warehouse_id,
+        quantity=quantity,
+        created_by=created_by,
+    )
+    if existing.payload_hash != expected_hash:
+        raise InventoryAdjustmentError(
+            409,
+            "Idempotency key was already used with a different payload",
+        )
+    return existing
 
 
 def provision_initial_stock(
@@ -84,6 +136,192 @@ def provision_initial_stock(
     )
     db.add(stock)
     return stock
+
+
+def reserve_stock(
+    db: Session,
+    *,
+    product_id: int,
+    quantity: int,
+    idempotency_key: str,
+    created_by: int | None = None,
+) -> StockReservation:
+    if isinstance(product_id, bool) or not isinstance(product_id, int) or product_id <= 0:
+        raise InventoryAdjustmentError(422, "product_id must be a positive integer")
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+        raise InventoryAdjustmentError(422, "quantity must be a positive integer")
+    if created_by is not None and (
+        isinstance(created_by, bool)
+        or not isinstance(created_by, int)
+        or created_by <= 0
+    ):
+        raise InventoryAdjustmentError(422, "created_by must be a positive integer")
+    if (
+        not isinstance(idempotency_key, str)
+        or not idempotency_key.strip()
+        or len(idempotency_key.strip()) > 64
+    ):
+        raise InventoryAdjustmentError(422, "A valid idempotency key is required")
+    idempotency_key = idempotency_key.strip()
+    if db.in_transaction() or db.new or db.dirty or db.deleted:
+        raise InventoryAdjustmentError(
+            409,
+            "Reservation creation requires a fresh session without an active transaction",
+        )
+
+    existing = _reservation_replay(
+        db,
+        idempotency_key=idempotency_key,
+        product_id=product_id,
+        quantity=quantity,
+        created_by=created_by,
+    )
+    if existing:
+        return existing
+
+    if created_by is not None and db.scalar(
+        select(User.id).where(User.id == created_by)
+    ) is None:
+        raise InventoryAdjustmentError(404, "Reservation creator not found")
+
+    product_and_warehouse = db.execute(
+        select(Product, Warehouse)
+        .outerjoin(Warehouse, Warehouse.id == Product.warehouse_id)
+        .where(Product.id == product_id)
+        .execution_options(populate_existing=True)
+        .with_for_update(of=Product)
+    ).one_or_none()
+    if product_and_warehouse is None:
+        raise InventoryAdjustmentError(404, "Product not found")
+    product, assigned_warehouse = product_and_warehouse
+    if assigned_warehouse is None:
+        raise InventoryAdjustmentError(409, "Product's assigned warehouse is unavailable")
+    warehouse_id = product.warehouse_id
+    payload_hash = reservation_payload_hash(
+        product_id=product_id,
+        warehouse_id=warehouse_id,
+        quantity=quantity,
+        created_by=created_by,
+    )
+
+    existing = _reservation_replay(
+        db,
+        idempotency_key=idempotency_key,
+        product_id=product_id,
+        quantity=quantity,
+        created_by=created_by,
+        warehouse_id=warehouse_id,
+    )
+    if existing:
+        return existing
+
+    quarantined = db.scalar(
+        select(InventoryQuarantine.id).where(
+            InventoryQuarantine.product_id == product_id,
+            InventoryQuarantine.status != "Reconciled",
+        )
+    )
+    if quarantined:
+        raise InventoryAdjustmentError(409, "Inventory is quarantined or unreconciled")
+
+    stock = db.execute(
+        select(WarehouseStock.id)
+        .where(
+            WarehouseStock.product_id == product_id,
+            WarehouseStock.warehouse_id == warehouse_id,
+        )
+        .with_for_update()
+    ).one_or_none()
+    if stock is None:
+        raise InventoryAdjustmentError(404, "Warehouse stock record not found")
+
+    owned_reservations = (
+        select(func.coalesce(func.sum(StockReservation.quantity), 0))
+        .where(
+            StockReservation.product_id == product_id,
+            StockReservation.warehouse_id == warehouse_id,
+            StockReservation.state == "Active",
+        )
+        .scalar_subquery()
+    )
+    result = db.execute(
+        update(WarehouseStock)
+        .where(
+            WarehouseStock.id == stock.id,
+            owned_reservations
+            == WarehouseStock.reserved - WarehouseStock.unallocated_reserved,
+            WarehouseStock.on_hand - WarehouseStock.reserved >= quantity,
+            WarehouseStock.reserved + quantity <= WarehouseStock.on_hand,
+        )
+        .values(
+            reserved=WarehouseStock.reserved + quantity,
+            version=WarehouseStock.version + 1,
+            updated_at=now(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        existing = _reservation_replay(
+            db,
+            idempotency_key=idempotency_key,
+            product_id=product_id,
+            quantity=quantity,
+            created_by=created_by,
+            warehouse_id=warehouse_id,
+        )
+        if existing:
+            return existing
+
+        current_stock = db.execute(
+            select(
+                WarehouseStock.on_hand,
+                WarehouseStock.reserved,
+                WarehouseStock.unallocated_reserved,
+            ).where(WarehouseStock.id == stock.id)
+        ).one_or_none()
+        if current_stock is None:
+            raise InventoryAdjustmentError(404, "Warehouse stock record not found")
+        owned_reserved = db.scalar(
+            select(func.coalesce(func.sum(StockReservation.quantity), 0)).where(
+                StockReservation.product_id == product_id,
+                StockReservation.warehouse_id == warehouse_id,
+                StockReservation.state == "Active",
+            )
+        )
+        if owned_reserved != current_stock.reserved - current_stock.unallocated_reserved:
+            raise InventoryAdjustmentError(409, "Inventory reservations are unreconciled")
+        raise InventoryAdjustmentError(409, "Insufficient available stock")
+
+    reservation = StockReservation(
+        idempotency_key=idempotency_key,
+        payload_hash=payload_hash,
+        warehouse_id=warehouse_id,
+        product_id=product_id,
+        quantity=quantity,
+        state="Active",
+        order_id=None,
+        order_item_id=None,
+        expires_at=None,
+        created_by=created_by,
+    )
+    db.add(reservation)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = _reservation_replay(
+            db,
+            idempotency_key=idempotency_key,
+            product_id=product_id,
+            quantity=quantity,
+            created_by=created_by,
+            warehouse_id=warehouse_id,
+        )
+        if existing:
+            return existing
+        raise
+
+    return reservation
 
 
 def adjust_stock(
