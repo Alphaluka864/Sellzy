@@ -13,6 +13,7 @@ from app.db import Base
 from app.inventory import (
     InventoryAdjustmentError,
     reservation_payload_hash,
+    release_stock_reservation,
     reserve_stock,
 )
 from app.models import (
@@ -84,6 +85,26 @@ def make_records(
     db.add(stock)
     db.commit()
     return actor, product, warehouse, stock
+
+
+def make_reservation(db, actor, product, warehouse, *, quantity, state="Active"):
+    reservation = StockReservation(
+        idempotency_key=f"release-{uuid.uuid4().hex}",
+        payload_hash=reservation_payload_hash(
+            product_id=product.id,
+            warehouse_id=warehouse.id,
+            quantity=quantity,
+            created_by=actor.id,
+        ),
+        warehouse_id=warehouse.id,
+        product_id=product.id,
+        quantity=quantity,
+        state=state,
+        created_by=actor.id,
+    )
+    db.add(reservation)
+    db.commit()
+    return reservation
 
 
 def test_reservation_payload_hash_is_deterministic_and_semantic():
@@ -631,5 +652,289 @@ def test_concurrent_distinct_reservations_cannot_oversubscribe(db_factory):
             StockReservation.state == "Active",
         )
     ) == stock.reserved
+    assert verify.scalar(select(func.count(StockMovement.id))) == 0
+    verify.close()
+
+
+@pytest.mark.parametrize("reservation_id", [0, -1, True, 1.0, "1"])
+def test_release_rejects_invalid_reservation_id(db_factory, reservation_id):
+    db = db_factory()
+    with pytest.raises(InventoryAdjustmentError) as error:
+        release_stock_reservation(db, reservation_id=reservation_id)
+
+    assert error.value.status_code == 422
+    db.close()
+
+
+def test_release_reservation_updates_projection_and_persists_timestamp(db_factory):
+    db = db_factory()
+    actor, product, warehouse, _ = make_records(
+        db,
+        on_hand=10,
+        reserved=5,
+        unallocated_reserved=2,
+    )
+    reservation = make_reservation(
+        db,
+        actor,
+        product,
+        warehouse,
+        quantity=3,
+    )
+
+    released = release_stock_reservation(db, reservation_id=reservation.id)
+    reservation_id = reservation.id
+    db.close()
+
+    verify = db_factory()
+    persisted = verify.get(StockReservation, reservation_id)
+    stock = verify.scalar(
+        select(WarehouseStock).where(
+            WarehouseStock.product_id == product.id,
+            WarehouseStock.warehouse_id == warehouse.id,
+        )
+    )
+    assert released.id == reservation_id
+    assert persisted.state == "Released"
+    assert persisted.released_at is not None
+    assert persisted.released_at >= persisted.created_at
+    assert stock.on_hand == 10
+    assert stock.reserved == 2
+    assert stock.unallocated_reserved == 2
+    assert verify.scalar(select(func.count(StockMovement.id))) == 0
+    verify.close()
+
+
+def test_repeated_release_returns_original_reservation_without_decrementing_again(
+    db_factory,
+):
+    db = db_factory()
+    actor, product, warehouse, _ = make_records(db, on_hand=10, reserved=4)
+    reservation = make_reservation(
+        db,
+        actor,
+        product,
+        warehouse,
+        quantity=4,
+    )
+
+    first = release_stock_reservation(db, reservation_id=reservation.id)
+    first_released_at = first.released_at
+    replay = release_stock_reservation(db, reservation_id=reservation.id)
+    reservation_id = reservation.id
+    db.close()
+
+    verify = db_factory()
+    persisted = verify.get(StockReservation, reservation_id)
+    stock = verify.scalar(
+        select(WarehouseStock).where(
+            WarehouseStock.product_id == product.id,
+            WarehouseStock.warehouse_id == warehouse.id,
+        )
+    )
+    assert replay.id == first.id == persisted.id
+    assert persisted.state == "Released"
+    assert persisted.released_at == first_released_at
+    assert stock.on_hand == 10
+    assert stock.reserved == 0
+    assert stock.unallocated_reserved == 0
+    assert stock.version == 1
+    assert verify.scalar(select(func.count(StockMovement.id))) == 0
+    verify.close()
+
+
+@pytest.mark.parametrize("state", ["Consumed", "Expired"])
+def test_release_rejects_terminal_reservation_states(db_factory, state):
+    db = db_factory()
+    actor, product, warehouse, stock = make_records(db, on_hand=10)
+    reservation = make_reservation(
+        db,
+        actor,
+        product,
+        warehouse,
+        quantity=3,
+        state=state,
+    )
+    reservation_id = reservation.id
+    db.close()
+
+    db = db_factory()
+    with pytest.raises(InventoryAdjustmentError) as error:
+        release_stock_reservation(db, reservation_id=reservation_id)
+
+    assert error.value.status_code == 409
+    db.close()
+
+    verify = db_factory()
+    persisted = verify.get(StockReservation, reservation_id)
+    persisted_stock = verify.get(WarehouseStock, stock.id)
+    assert persisted.state == state
+    assert persisted.released_at is None
+    assert persisted_stock.reserved == 0
+    assert verify.scalar(select(func.count(StockMovement.id))) == 0
+    verify.close()
+
+
+def test_release_rejects_missing_reservation(db_factory):
+    db = db_factory()
+    with pytest.raises(InventoryAdjustmentError) as error:
+        release_stock_reservation(db, reservation_id=999999)
+
+    assert error.value.status_code == 404
+    db.close()
+
+
+def test_release_rejects_missing_stock_record(db_factory):
+    db = db_factory()
+    actor, product, warehouse, stock = make_records(db, on_hand=10)
+    reservation = make_reservation(
+        db,
+        actor,
+        product,
+        warehouse,
+        quantity=3,
+    )
+    reservation_id = reservation.id
+    db.delete(stock)
+    db.commit()
+    db.close()
+
+    db = db_factory()
+    with pytest.raises(InventoryAdjustmentError) as error:
+        release_stock_reservation(db, reservation_id=reservation_id)
+
+    assert error.value.status_code == 409
+    db.close()
+
+    verify = db_factory()
+    persisted = verify.get(StockReservation, reservation_id)
+    assert persisted.state == "Active"
+    assert persisted.released_at is None
+    assert verify.scalar(select(func.count(WarehouseStock.id))) == 0
+    assert verify.scalar(select(func.count(StockMovement.id))) == 0
+    verify.close()
+
+
+def test_release_rejects_unreconciled_reservation_totals_without_changes(db_factory):
+    db = db_factory()
+    actor, product, warehouse, stock = make_records(
+        db,
+        on_hand=10,
+        reserved=5,
+        unallocated_reserved=1,
+    )
+    reservation = make_reservation(
+        db,
+        actor,
+        product,
+        warehouse,
+        quantity=2,
+    )
+    reservation_id = reservation.id
+    db.close()
+
+    db = db_factory()
+    with pytest.raises(InventoryAdjustmentError) as error:
+        release_stock_reservation(db, reservation_id=reservation_id)
+
+    assert error.value.status_code == 409
+    db.close()
+
+    verify = db_factory()
+    persisted = verify.get(StockReservation, reservation_id)
+    persisted_stock = verify.get(WarehouseStock, stock.id)
+    assert persisted.state == "Active"
+    assert persisted.released_at is None
+    assert persisted_stock.on_hand == 10
+    assert persisted_stock.reserved == 5
+    assert persisted_stock.unallocated_reserved == 1
+    assert verify.scalar(select(func.count(StockMovement.id))) == 0
+    verify.close()
+
+
+def test_release_stock_update_failure_rolls_back_reservation_state(db_factory):
+    db = db_factory()
+    actor, product, warehouse, stock = make_records(
+        db,
+        on_hand=10,
+        reserved=3,
+    )
+    reservation = make_reservation(
+        db,
+        actor,
+        product,
+        warehouse,
+        quantity=3,
+    )
+    db.execute(
+        text(
+            "CREATE TRIGGER reject_test_stock_release "
+            "BEFORE UPDATE OF reserved ON warehouse_stock "
+            "WHEN NEW.reserved < OLD.reserved "
+            "BEGIN SELECT RAISE(ABORT, 'test stock release failure'); END"
+        )
+    )
+    db.commit()
+    reservation_id = reservation.id
+    stock_id = stock.id
+    db.close()
+
+    db = db_factory()
+    with pytest.raises(IntegrityError):
+        release_stock_reservation(db, reservation_id=reservation_id)
+    db.close()
+
+    verify = db_factory()
+    persisted = verify.get(StockReservation, reservation_id)
+    persisted_stock = verify.get(WarehouseStock, stock_id)
+    assert persisted.state == "Active"
+    assert persisted.released_at is None
+    assert persisted_stock.on_hand == 10
+    assert persisted_stock.reserved == 3
+    assert persisted_stock.unallocated_reserved == 0
+    assert verify.scalar(select(func.count(StockMovement.id))) == 0
+    verify.close()
+
+
+def test_concurrent_duplicate_releases_decrement_stock_once(db_factory):
+    setup = db_factory()
+    actor, product, warehouse, stock = make_records(
+        setup,
+        on_hand=10,
+        reserved=4,
+    )
+    reservation = make_reservation(
+        setup,
+        actor,
+        product,
+        warehouse,
+        quantity=4,
+    )
+    values = reservation.id, stock.id
+    setup.close()
+    barrier = threading.Barrier(2)
+
+    def worker():
+        db = db_factory()
+        try:
+            barrier.wait(timeout=5)
+            released = release_stock_reservation(db, reservation_id=values[0])
+            return released.id
+        finally:
+            db.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: worker(), range(2)))
+
+    verify = db_factory()
+    persisted = verify.get(StockReservation, values[0])
+    persisted_stock = verify.get(WarehouseStock, values[1])
+    assert results == [values[0], values[0]]
+    assert persisted.state == "Released"
+    assert persisted.released_at is not None
+    assert persisted_stock.on_hand == 10
+    assert persisted_stock.reserved == 0
+    assert persisted_stock.unallocated_reserved == 0
+    assert persisted_stock.version == 1
     assert verify.scalar(select(func.count(StockMovement.id))) == 0
     verify.close()

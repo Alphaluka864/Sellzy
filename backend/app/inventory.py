@@ -324,6 +324,122 @@ def reserve_stock(
     return reservation
 
 
+def release_stock_reservation(
+    db: Session,
+    *,
+    reservation_id: int,
+) -> StockReservation:
+    if (
+        isinstance(reservation_id, bool)
+        or not isinstance(reservation_id, int)
+        or reservation_id <= 0
+    ):
+        raise InventoryAdjustmentError(
+            422,
+            "reservation_id must be a positive integer",
+        )
+    if db.in_transaction() or db.new or db.dirty or db.deleted:
+        raise InventoryAdjustmentError(
+            409,
+            "Reservation release requires a fresh session without an active transaction",
+        )
+
+    try:
+        if db.get_bind().dialect.name == "sqlite":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+        reservation = db.execute(
+            select(StockReservation)
+            .where(StockReservation.id == reservation_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if reservation is None:
+            raise InventoryAdjustmentError(404, "Stock reservation not found")
+        if reservation.state == "Released":
+            db.commit()
+            return reservation
+        if reservation.state != "Active":
+            raise InventoryAdjustmentError(
+                409,
+                "Only active stock reservations can be released",
+            )
+
+        stock = db.execute(
+            select(WarehouseStock)
+            .where(
+                WarehouseStock.product_id == reservation.product_id,
+                WarehouseStock.warehouse_id == reservation.warehouse_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if stock is None:
+            raise InventoryAdjustmentError(409, "Warehouse stock record not found")
+
+        active_reservations_query = (
+            select(func.coalesce(func.sum(StockReservation.quantity), 0))
+            .where(
+                StockReservation.product_id == reservation.product_id,
+                StockReservation.warehouse_id == reservation.warehouse_id,
+                StockReservation.state == "Active",
+            )
+        )
+        active_reservations = active_reservations_query.scalar_subquery()
+        active_total = db.scalar(active_reservations_query)
+        if active_total != stock.reserved - stock.unallocated_reserved:
+            raise InventoryAdjustmentError(
+                409,
+                "Inventory reservations are unreconciled",
+            )
+
+        released_at = now()
+        state_result = db.execute(
+            update(StockReservation)
+            .where(
+                StockReservation.id == reservation_id,
+                StockReservation.state == "Active",
+            )
+            .values(state="Released", released_at=released_at)
+            .execution_options(synchronize_session="fetch")
+        )
+        if state_result.rowcount != 1:
+            raise InventoryAdjustmentError(
+                409,
+                "Stock reservation changed during release",
+            )
+
+        stock_result = db.execute(
+            update(WarehouseStock)
+            .where(
+                WarehouseStock.id == stock.id,
+                WarehouseStock.reserved >= reservation.quantity,
+                WarehouseStock.unallocated_reserved
+                <= WarehouseStock.reserved - reservation.quantity,
+                active_reservations
+                == WarehouseStock.reserved
+                - WarehouseStock.unallocated_reserved
+                - reservation.quantity,
+            )
+            .values(
+                reserved=WarehouseStock.reserved - reservation.quantity,
+                version=WarehouseStock.version + 1,
+                updated_at=released_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if stock_result.rowcount != 1:
+            raise InventoryAdjustmentError(
+                409,
+                "Inventory changed during reservation release",
+            )
+
+        db.commit()
+        return reservation
+    except Exception:
+        db.rollback()
+        raise
+
+
 def adjust_stock(
     db: Session,
     *,
